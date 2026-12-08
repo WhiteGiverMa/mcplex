@@ -123,7 +123,7 @@ Core serve flags:
   --oauth                    Act as OAuth 2.1 server for OAuth-only clients (needs --public-url, --token)
 
 Advanced flags (run 'mcplex serve -h' for full list):
-  --allow-root, --data-dir, --max-output, --cors-origin, --insecure-no-token, --session-idle-ttl, --oauth-redirect-allow, --compact-schema, --trust-workspace-mcp`)
+  --allow-root, --data-dir, --max-output, --cors-origin, --insecure-no-token, --session-idle-ttl, --oauth-redirect-allow, --compact-schema, --catalog-preview, --pin, --trust-workspace-mcp`)
 }
 
 func splitCommaSeparated(values []string) []string {
