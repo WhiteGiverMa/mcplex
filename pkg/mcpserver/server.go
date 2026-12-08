@@ -80,6 +80,10 @@ type ServerOptions struct {
 	SkillResourceURI   string  // optional MCP resource URI, e.g. "mcplex://skill"
 	SkillResourceName  string
 	SkillResourceText  string
+	CatalogPreview     int      // downstream tool names shown per server (0 with CatalogDisabled disables injection)
+	CatalogDisabled    bool     // disable downstream catalog injection without disabling pinned tools
+	Pinned             []string // CLI --pin selectors: server, server.*, or server.tool
+	CompactSchema      bool     // keep exec description compact when downstream catalog injection is enabled
 }
 
 type inFlightEntry struct {
@@ -91,6 +95,12 @@ type inFlightEntry struct {
 type clientRPCResult struct {
 	Result json.RawMessage
 	Error  *rpcError
+}
+
+type pinnedToolRoute struct {
+	server       string
+	originalName string
+	definition   map[string]any
 }
 
 type Server struct {
@@ -105,6 +115,10 @@ type Server struct {
 	clientSupportsRoots atomic.Bool
 	stdioSend           func(payload any)
 	pendingClient       map[string]chan clientRPCResult
+	catalogOnce         sync.Once
+	catalogText         string
+	pinnedTools         []pinnedToolRoute
+	pinnedByName        map[string]pinnedToolRoute
 }
 
 // NewServer wraps an Engine in an MCP server with default options.
@@ -117,11 +131,18 @@ func NewServerWithOptions(engine *ptcruntime.Engine, opts ServerOptions) *Server
 	if strings.TrimSpace(opts.ServerName) == "" {
 		opts.ServerName = ServerName
 	}
+	if opts.CatalogPreview == 0 && !opts.CatalogDisabled {
+		opts.CatalogPreview = 6
+	}
+	if opts.CatalogPreview < 0 {
+		opts.CatalogPreview = 0
+	}
 	return &Server{
 		Engine:        engine,
 		opts:          opts,
 		inFlight:      map[string]inFlightEntry{},
 		pendingClient: map[string]chan clientRPCResult{},
+		pinnedByName:  map[string]pinnedToolRoute{},
 	}
 }
 
@@ -137,6 +158,140 @@ func (s *Server) serverVersion() string {
 		return s.opts.ServerVersion
 	}
 	return ServerVersion
+}
+
+func (s *Server) ensureCatalog(ctx context.Context) {
+	s.catalogOnce.Do(func() {
+		if s.Engine == nil {
+			return
+		}
+		servers := s.Engine.DiscoverDownstreamMCP(ctx, "")
+		pinnedKeys := s.buildPinnedTools(servers)
+		if s.opts.CatalogDisabled || s.opts.CatalogPreview <= 0 {
+			return
+		}
+		s.catalogText = formatDownstreamCatalog(servers, pinnedKeys, s.opts.CatalogPreview)
+	})
+}
+
+func (s *Server) buildPinnedTools(servers []capabilities.DownstreamServer) map[string]bool {
+	used := map[string]bool{
+		"exec":  true,
+		"read":  true,
+		"spawn": true,
+		"task":  true,
+		"docs":  true,
+	}
+	pinnedKeys := map[string]bool{}
+	for _, server := range servers {
+		for _, tool := range server.Tools {
+			if !pinnedToolSelected(server, tool.Name, s.opts.Pinned) {
+				continue
+			}
+			pinnedKeys[server.Name+"\x00"+tool.Name] = true
+			exposed := tool.Name
+			if server.PinPrefix || used[exposed] {
+				exposed = server.Name + "__" + tool.Name
+			}
+			base := exposed
+			for n := 2; used[exposed]; n++ {
+				exposed = fmt.Sprintf("%s__%d", base, n)
+			}
+			used[exposed] = true
+			route := pinnedToolRoute{
+				server:       server.Name,
+				originalName: tool.Name,
+				definition:   pinnedToolDefinition(exposed, tool),
+			}
+			s.pinnedTools = append(s.pinnedTools, route)
+			s.pinnedByName[exposed] = route
+		}
+	}
+	return pinnedKeys
+}
+
+func pinnedToolSelected(server capabilities.DownstreamServer, toolName string, cliSelectors []string) bool {
+	if server.Pinned {
+		return true
+	}
+	for _, pinned := range server.PinnedTools {
+		if pinned == toolName {
+			return true
+		}
+	}
+	for _, selector := range cliSelectors {
+		if pinSelectorMatches(selector, server.Name, toolName) {
+			return true
+		}
+	}
+	return false
+}
+
+func pinSelectorMatches(selector, serverName, toolName string) bool {
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return false
+	}
+	if selector == serverName || selector == serverName+".*" {
+		return true
+	}
+	prefix := serverName + "."
+	if strings.HasPrefix(selector, prefix) {
+		return strings.TrimPrefix(selector, prefix) == toolName
+	}
+	return false
+}
+
+func pinnedToolDefinition(exposedName string, tool capabilities.ToolDescriptor) map[string]any {
+	definition := make(map[string]any, len(tool.Definition)+1)
+	for key, value := range tool.Definition {
+		if key != "name" {
+			definition[key] = value
+		}
+	}
+	definition["name"] = exposedName
+	if _, ok := definition["description"]; !ok && tool.Description != "" {
+		definition["description"] = tool.Description
+	}
+	if _, ok := definition["inputSchema"]; !ok && tool.InputSchema != nil {
+		definition["inputSchema"] = tool.InputSchema
+	}
+	return definition
+}
+
+func formatDownstreamCatalog(servers []capabilities.DownstreamServer, pinnedKeys map[string]bool, preview int) string {
+	if preview <= 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(servers))
+	for _, server := range servers {
+		names := make([]string, 0, len(server.Tools))
+		for _, tool := range server.Tools {
+			if pinnedKeys[server.Name+"\x00"+tool.Name] {
+				continue
+			}
+			names = append(names, tool.Name)
+		}
+		if len(names) == 0 {
+			if len(server.Tools) > 0 {
+				parts = append(parts, server.Name+" [all tools exposed directly]")
+			} else {
+				parts = append(parts, server.Name+" []")
+			}
+			continue
+		}
+		shown := names
+		suffix := ""
+		if len(names) > preview {
+			shown = names[:preview]
+			suffix = fmt.Sprintf(", ... +%d more", len(names)-preview)
+		}
+		parts = append(parts, fmt.Sprintf("%s [%s%s]", server.Name, strings.Join(shown, ", "), suffix))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Downstream MCP servers (via mcp.<server>.<tool>): " + strings.Join(parts, "; ")
 }
 
 // Serve reads JSON-RPC messages from in and writes responses to out until EOF or ctx cancellation.
@@ -558,6 +713,7 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 			} `json:"workspaceFolders"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
+		s.ensureCatalog(ctx)
 		if sid == "" && params.Capabilities.Roots != nil {
 			s.clientSupportsRoots.Store(true)
 		}
@@ -597,6 +753,13 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 				}
 			}
 		}
+		if s.catalogText != "" {
+			if inst != "" {
+				inst += "\n\n" + s.catalogText
+			} else {
+				inst = s.catalogText
+			}
+		}
 		if inst != "" {
 			result["instructions"] = inst
 		}
@@ -610,6 +773,7 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 		return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 
 	case "tools/list":
+		s.ensureCatalog(ctx)
 		tools := []any{s.execToolDefinition()}
 		if s.opts.Tools.Read {
 			tools = append(tools, s.readToolDefinition())
@@ -619,6 +783,9 @@ func (s *Server) handleSingle(ctx context.Context, req jsonRPCRequest) *jsonRPCR
 		}
 		if s.opts.Tools.Docs {
 			tools = append(tools, s.docsToolDefinition())
+		}
+		for _, pinned := range s.pinnedTools {
+			tools = append(tools, pinned.definition)
 		}
 		for _, t := range tools {
 			annotateTool(t.(map[string]any))
@@ -712,6 +879,13 @@ func (s *Server) execToolDefinition() map[string]any {
 	desc := strings.TrimSpace(s.opts.ExecDescription)
 	if desc == "" {
 		desc = "Execute a TypeScript program in an isolated Programmatic Tool Calling (PTC) sandbox to compose search, AST outline, file reads, low-token multi-file atomic edits (edit.apply + sh.checks; opt-in tx rollback), read-only git, shell checks, session state, and external MCP calls in ONE turn. Intermediate data stays in sandbox memory; return a compact structured summary."
+	}
+	if s.catalogText != "" && !s.opts.CompactSchema {
+		if desc != "" {
+			desc += "\n\n" + s.catalogText
+		} else {
+			desc = s.catalogText
+		}
 	}
 	timeoutDesc := "Optional execution deadline in milliseconds (default 20000, max 120000). Subprocess trees are automatically killed on timeout. For >15s builds/tests or daemons, use built-in run_command + manage_task."
 	maxOutDesc := "Optional max UTF-8 bytes returned inline (default 9600). Above ~10000 Antigravity spills the response to output.txt, so keep the default: long text is paged (print(state.page(key, 2)) for the next page) and whole files are best read with native read_file."
@@ -910,7 +1084,26 @@ func (s *Server) dispatchToolCall(ctx context.Context, id json.RawMessage, name 
 		return toolTextResponse(id, text, false)
 
 	default:
-		return unknownToolResponse(id, name)
+		s.ensureCatalog(ctx)
+		route, ok := s.pinnedByName[name]
+		if !ok {
+			return unknownToolResponse(id, name)
+		}
+		arguments := map[string]any{}
+		if trimmed := bytes.TrimSpace(rawArgs); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &arguments); err != nil {
+				return toolTextResponse(id, "BadArgs: invalid pinned tool arguments: "+err.Error(), true)
+			}
+		}
+		result, err := s.Engine.CallDownstreamMCPToolRaw(ctx, "", route.server, route.originalName, arguments)
+		if err != nil {
+			return toolTextResponse(id, err.Error(), true)
+		}
+		return &jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  result,
+		}
 	}
 }
 

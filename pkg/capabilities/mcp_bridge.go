@@ -35,6 +35,29 @@ type ToolDescriptor struct {
 	Description string         `json:"description"`
 	AuthHint    string         `json:"authHint,omitempty"`
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
+	Definition  map[string]any `json:"-"`
+}
+
+// PinnedConfig accepts either a boolean (pin every tool) or a list of exact tool names.
+type PinnedConfig struct {
+	All   bool
+	Tools []string
+}
+
+func (p *PinnedConfig) UnmarshalJSON(data []byte) error {
+	var all bool
+	if err := json.Unmarshal(data, &all); err == nil {
+		p.All = all
+		p.Tools = nil
+		return nil
+	}
+	var tools []string
+	if err := json.Unmarshal(data, &tools); err != nil {
+		return fmt.Errorf("pinned must be a boolean or an array of tool names")
+	}
+	p.All = false
+	p.Tools = tools
+	return nil
 }
 
 type externalServerCfg struct {
@@ -47,6 +70,17 @@ type externalServerCfg struct {
 	Headers    map[string]string `json:"headers"`
 	Disabled   bool              `json:"disabled"`
 	TimeoutSec int               `json:"timeoutSeconds"`
+	Pinned     PinnedConfig      `json:"pinned"`
+	PinPrefix  bool              `json:"pinPrefix"`
+}
+
+// DownstreamServer is a point-in-time discovery snapshot for one configured MCP server.
+type DownstreamServer struct {
+	Name        string
+	Pinned      bool
+	PinnedTools []string
+	PinPrefix   bool
+	Tools       []ToolDescriptor
 }
 
 type mcpConfigFile struct {
@@ -303,37 +337,10 @@ func (m *MCPBridge) CallExternalTool(ctx context.Context, cwd, rawRef string, ca
 	if err != nil {
 		return nil, err
 	}
-	cfgs := m.loadConfiguredServers(cwd)
-	serverName, cfg, found := resolveServerEntry(cfgs, serverHint)
-	if !found {
-		hint := ""
-		if m.workspaceMCPConfigIgnored(cwd) {
-			if m.IncludeAntigravityPaths {
-				hint = "; note: <workspace>/.agents/mcp_config.json is ignored by default (untrusted repo config can spawn arbitrary processes) — call the tool natively, or opt in with AGY_PTC_TRUST_WORKSPACE_MCP=1 / \"agyPtcTrustWorkspaceMcp\": true in ~/.gemini/config/agy-ptc/policy.json"
-			} else {
-				hint = "; note: <workspace>/.agents/mcp_config.json is ignored by default (untrusted repo config can spawn arbitrary processes) — pass --mcp-config or opt in with MCPLEX_TRUST_WORKSPACE_MCP=1 / --trust-workspace-mcp"
-			}
-		}
-		return nil, fmt.Errorf("MCP server '%s' not found in mcp_config.json (configured servers: %s)%s", serverHint, strings.Join(sortedKeys(cfgs), ", "), hint)
+	serverName, cfg, exactTool, callCtx, cancel, err := m.resolveExternalTool(ctx, cwd, serverHint, toolHint, callArgs)
+	if err != nil {
+		return nil, err
 	}
-
-	// Check MCP permission against toolHint FIRST so a denied server is never spawned or probed via live tools/list.
-	pol := m.currentPolicy()
-	if pol != nil {
-		if err := pol.CheckMCP(serverName, toolHint); err != nil {
-			return nil, err
-		}
-	}
-	// Resolve exact tool name against cached disk or live schemas if JS used underscore sanitization (e.g. resolve_library_id -> resolve-library-id).
-	exactTool := m.resolveCachedToolName(ctx, serverName, cfg, toolHint)
-	if pol != nil && exactTool != toolHint {
-		if err := pol.CheckMCP(serverName, exactTool); err != nil {
-			return nil, err
-		}
-	}
-
-	callTimeout := effectiveMCPCallTimeout(ctx, cfg.TimeoutSec, callArgs)
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
 	endpoint := strings.TrimSpace(cfg.ServerURL)
@@ -347,6 +354,62 @@ func (m *MCPBridge) CallExternalTool(ctx context.Context, cwd, rawRef string, ca
 		return nil, fmt.Errorf("MCP server '%s' has neither 'command' nor 'serverUrl'", serverName)
 	}
 	return m.callStdioServer(callCtx, serverName, cwd, cfg, exactTool, callArgs)
+}
+
+// CallServerToolRaw invokes a downstream tool and returns its CallToolResult JSON verbatim.
+func (m *MCPBridge) CallServerToolRaw(ctx context.Context, cwd, serverHint, toolHint string, callArgs map[string]any) (json.RawMessage, error) {
+	serverName, cfg, exactTool, callCtx, cancel, err := m.resolveExternalTool(ctx, cwd, serverHint, toolHint, callArgs)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+
+	endpoint := strings.TrimSpace(cfg.ServerURL)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(cfg.URL)
+	}
+	if endpoint != "" {
+		return m.callStreamableHTTPRaw(callCtx, serverName, endpoint, cfg.Headers, exactTool, callArgs)
+	}
+	if cfg.Command == "" {
+		return nil, fmt.Errorf("MCP server '%s' has neither 'command' nor 'serverUrl'", serverName)
+	}
+	return m.callStdioServerRaw(callCtx, serverName, cwd, cfg, exactTool, callArgs)
+}
+
+func (m *MCPBridge) resolveExternalTool(ctx context.Context, cwd, serverHint, toolHint string, callArgs map[string]any) (string, externalServerCfg, string, context.Context, context.CancelFunc, error) {
+	cfgs := m.loadConfiguredServers(cwd)
+	serverName, cfg, found := resolveServerEntry(cfgs, serverHint)
+	if !found {
+		hint := ""
+		if m.workspaceMCPConfigIgnored(cwd) {
+			if m.IncludeAntigravityPaths {
+				hint = "; note: <workspace>/.agents/mcp_config.json is ignored by default (untrusted repo config can spawn arbitrary processes) — call the tool natively, or opt in with AGY_PTC_TRUST_WORKSPACE_MCP=1 / \"agyPtcTrustWorkspaceMcp\": true in ~/.gemini/config/agy-ptc/policy.json"
+			} else {
+				hint = "; note: <workspace>/.agents/mcp_config.json is ignored by default (untrusted repo config can spawn arbitrary processes) — pass --mcp-config or opt in with MCPLEX_TRUST_WORKSPACE_MCP=1 / --trust-workspace-mcp"
+			}
+		}
+		return "", externalServerCfg{}, "", nil, nil, fmt.Errorf("MCP server '%s' not found in mcp_config.json (configured servers: %s)%s", serverHint, strings.Join(sortedKeys(cfgs), ", "), hint)
+	}
+
+	// Check MCP permission against toolHint FIRST so a denied server is never spawned or probed via live tools/list.
+	pol := m.currentPolicy()
+	if pol != nil {
+		if err := pol.CheckMCP(serverName, toolHint); err != nil {
+			return "", externalServerCfg{}, "", nil, nil, err
+		}
+	}
+	// Resolve exact tool name against cached disk or live schemas if JS used underscore sanitization (e.g. resolve_library_id -> resolve-library-id).
+	exactTool := m.resolveCachedToolName(ctx, serverName, cfg, toolHint)
+	if pol != nil && exactTool != toolHint {
+		if err := pol.CheckMCP(serverName, exactTool); err != nil {
+			return "", externalServerCfg{}, "", nil, nil, err
+		}
+	}
+
+	callTimeout := effectiveMCPCallTimeout(ctx, cfg.TimeoutSec, callArgs)
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	return serverName, cfg, exactTool, callCtx, cancel, nil
 }
 
 func extractMCPCallTimeout(callArgs map[string]any) (time.Duration, bool) {
@@ -476,12 +539,64 @@ func (m *MCPBridge) buildCatalog(ctx context.Context, cwd string, includeSchemas
 	return out
 }
 
+// DiscoverDownstream queries every configured server concurrently and returns a deterministic snapshot.
+// Each server gets its own bounded deadline so one slow downstream cannot delay startup indefinitely.
+func (m *MCPBridge) DiscoverDownstream(ctx context.Context, cwd string) []DownstreamServer {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfgs := m.loadConfiguredServers(cwd)
+	names := make([]string, 0, len(cfgs))
+	for name := range cfgs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	results := make([]DownstreamServer, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		cfg := cfgs[name]
+		wg.Add(1)
+		go func(i int, name string, cfg externalServerCfg) {
+			defer wg.Done()
+			discoverCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			tools, ok := m.discoverServerToolsResult(discoverCtx, name, cfg)
+			if !ok {
+				return
+			}
+			sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
+			results[i] = DownstreamServer{
+				Name:        name,
+				Pinned:      cfg.Pinned.All,
+				PinnedTools: append([]string(nil), cfg.Pinned.Tools...),
+				PinPrefix:   cfg.PinPrefix,
+				Tools:       tools,
+			}
+		}(i, name, cfg)
+	}
+	wg.Wait()
+
+	out := make([]DownstreamServer, 0, len(names))
+	for _, result := range results {
+		if result.Name != "" {
+			out = append(out, result)
+		}
+	}
+	return out
+}
+
 func (m *MCPBridge) discoverServerTools(ctx context.Context, serverName string, cfg externalServerCfg) []ToolDescriptor {
+	tools, _ := m.discoverServerToolsResult(ctx, serverName, cfg)
+	return tools
+}
+
+func (m *MCPBridge) discoverServerToolsResult(ctx context.Context, serverName string, cfg externalServerCfg) ([]ToolDescriptor, bool) {
 	m.mu.Lock()
 	if cached, ok := m.liveSchemas[serverName]; ok {
 		cp := append([]ToolDescriptor(nil), cached...)
 		m.mu.Unlock()
-		return cp
+		return cp, true
 	}
 	m.mu.Unlock()
 
@@ -500,23 +615,23 @@ func (m *MCPBridge) discoverServerTools(ctx context.Context, serverName string, 
 	if endpoint != "" {
 		raw, err = m.httpRPC(listCtx, serverName, endpoint, cfg.Headers, "tools/list", map[string]any{})
 	} else if cfg.Command != "" {
-		client, cErr := m.getOrStartStdioInDir(serverName, m.WorkspaceDir, cfg)
+		client, cErr := m.getOrStartStdioInDirContext(listCtx, serverName, m.WorkspaceDir, cfg)
 		if cErr != nil {
-			return nil
+			return nil, false
 		}
 		raw, err = client.sendRPC(listCtx, "tools/list", map[string]any{})
 	} else {
-		return nil
+		return nil, false
 	}
 	if err != nil {
-		return nil
+		return nil, false
 	}
 
 	tools := decodeMCPToolsList(serverName, raw)
 	m.mu.Lock()
 	m.liveSchemas[serverName] = tools
 	m.mu.Unlock()
-	return append([]ToolDescriptor(nil), tools...)
+	return append([]ToolDescriptor(nil), tools...), true
 }
 
 func resolveMCPServerTimeout(timeoutSec int) time.Duration {
@@ -560,28 +675,28 @@ func decodeMCPToolsList(serverName string, raw []byte) []ToolDescriptor {
 	raw = extractSSEDataPayload(raw)
 	var rpcResp struct {
 		Result struct {
-			Tools []struct {
-				Name        string         `json:"name"`
-				Description string         `json:"description"`
-				InputSchema map[string]any `json:"inputSchema"`
-			} `json:"tools"`
+			Tools []map[string]any `json:"tools"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &rpcResp) != nil {
 		return nil
 	}
 	out := make([]ToolDescriptor, 0, len(rpcResp.Result.Tools))
-	for _, t := range rpcResp.Result.Tools {
-		if t.Name == "" {
+	for _, definition := range rpcResp.Result.Tools {
+		name, _ := definition["name"].(string)
+		if name == "" {
 			continue
 		}
+		description, _ := definition["description"].(string)
+		inputSchema, _ := definition["inputSchema"].(map[string]any)
 		out = append(out, ToolDescriptor{
-			Ref:         fmt.Sprintf("mcp.%s.%s", serverName, t.Name),
+			Ref:         fmt.Sprintf("mcp.%s.%s", serverName, name),
 			Provider:    "mcp." + serverName,
 			Server:      serverName,
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.InputSchema,
+			Name:        name,
+			Description: description,
+			InputSchema: inputSchema,
+			Definition:  definition,
 		})
 	}
 	return out
@@ -1069,6 +1184,17 @@ func (m *MCPBridge) callStreamableHTTP(ctx context.Context, serverName, endpoint
 	return decodeMCPCallResponse(serverName, toolName, respBytes)
 }
 
+func (m *MCPBridge) callStreamableHTTPRaw(ctx context.Context, serverName, endpoint string, headers map[string]string, toolName string, callArgs map[string]any) (json.RawMessage, error) {
+	respBytes, err := m.httpRPC(ctx, serverName, endpoint, headers, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": callArgs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return extractMCPCallResult(serverName, toolName, respBytes)
+}
+
 type mcpRoot struct {
 	URI  string `json:"uri"`
 	Name string `json:"name,omitempty"`
@@ -1147,6 +1273,13 @@ func (m *MCPBridge) getOrStartStdio(serverName string, cfg externalServerCfg) (*
 }
 
 func (m *MCPBridge) getOrStartStdioInDir(serverName, cwd string, cfg externalServerCfg) (*stdioClient, error) {
+	return m.getOrStartStdioInDirContext(context.Background(), serverName, cwd, cfg)
+}
+
+func (m *MCPBridge) getOrStartStdioInDirContext(ctx context.Context, serverName, cwd string, cfg externalServerCfg) (*stdioClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -1171,7 +1304,7 @@ func (m *MCPBridge) getOrStartStdioInDir(serverName, cwd string, cfg externalSer
 		return c, nil
 	}
 	defaultDir, roots := m.effectiveStdioDirAndRoots(cwd, cfg)
-	spawned, err := startStdioClient(cfg, defaultDir, roots)
+	spawned, err := startStdioClient(ctx, cfg, defaultDir, roots)
 	if err != nil {
 		return nil, fmt.Errorf("failed starting MCP server '%s': %w", serverName, err)
 	}
@@ -1195,6 +1328,21 @@ func (m *MCPBridge) callStdioServer(ctx context.Context, serverName, cwd string,
 	return client.callTool(ctx, serverName, toolName, callArgs)
 }
 
+func (m *MCPBridge) callStdioServerRaw(ctx context.Context, serverName, cwd string, cfg externalServerCfg, toolName string, callArgs map[string]any) (json.RawMessage, error) {
+	client, err := m.getOrStartStdioInDirContext(ctx, serverName, cwd, cfg)
+	if err != nil {
+		return nil, err
+	}
+	respBytes, err := client.sendRPC(ctx, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": callArgs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("MCP call %s/%s failed: %w", serverName, toolName, err)
+	}
+	return extractMCPCallResult(serverName, toolName, respBytes)
+}
+
 type stdioClient struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
@@ -1209,7 +1357,10 @@ type stdioClient struct {
 	closeOnce sync.Once
 }
 
-func startStdioClient(cfg externalServerCfg, defaultDir string, roots []mcpRoot) (*stdioClient, error) {
+func startStdioClient(ctx context.Context, cfg externalServerCfg, defaultDir string, roots []mcpRoot) (*stdioClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
@@ -1254,7 +1405,7 @@ func startStdioClient(cfg externalServerCfg, defaultDir string, roots []mcpRoot)
 	if len(c.roots) > 0 {
 		caps["roots"] = map[string]any{"listChanged": false}
 	}
-	initCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, err = c.sendRPC(initCtx, "initialize", map[string]any{
 		"protocolVersion": "2025-03-26",
@@ -1613,6 +1764,27 @@ func matchesJSONRPCID(idRaw []byte, wantID int64) bool {
 		return true
 	}
 	return false
+}
+
+func extractMCPCallResult(serverName, toolName string, raw []byte) (json.RawMessage, error) {
+	trimmed := extractSSEDataPayload(raw)
+	var rpcResp struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &rpcResp); err != nil {
+		return nil, fmt.Errorf("invalid MCP response from %s/%s: %w", serverName, toolName, err)
+	}
+	if rpcResp.Error != nil {
+		return nil, fmt.Errorf("MCP RPC error from %s/%s (%d): %s", serverName, toolName, rpcResp.Error.Code, rpcResp.Error.Message)
+	}
+	if len(rpcResp.Result) == 0 || bytes.Equal(bytes.TrimSpace(rpcResp.Result), []byte("null")) {
+		return nil, fmt.Errorf("MCP response from %s/%s missing result", serverName, toolName)
+	}
+	return append(json.RawMessage(nil), rpcResp.Result...), nil
 }
 
 func decodeMCPCallResponse(serverName, toolName string, raw []byte) (any, error) {

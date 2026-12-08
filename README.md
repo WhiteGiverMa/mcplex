@@ -110,6 +110,34 @@ By default, `mcplex serve` runs with `--tools all` and exposes **5 orthogonal to
 | `task` | Manage spawned tasks: `list`, `status`, incremental `logs` (`offset`/`tail`), `wait` (with instant `expect` regex readiness wakeup), stdin `input`, `kill`, `kill_all` |
 | `docs` | Instant on-demand API & pattern lookup (`docs()` index, `docs({ topic })` by namespace, `docs({ query })` keyword search) so clients keep upfront prompt overhead minimal |
 
+### Downstream catalog & direct pinned tools
+
+On the first `initialize` or `tools/list`, MCPlex discovers configured downstream MCP tools with a bounded 4-second per-server timeout. A compact neutral catalog is appended to `initialize.result.instructions` and the `exec` description. Use `--catalog-preview N` to change the per-server preview (default `6`), or `--catalog-preview 0` to disable catalog injection. `--compact-schema` keeps the `exec` description compact.
+
+Pin selected downstream tools to expose them directly in top-level `tools/list` and route `tools/call` without the TypeScript sandbox:
+
+```json
+{
+  "mcpServers": {
+    "openviking": {
+      "command": "openviking",
+      "args": ["mcp"],
+      "pinned": true,
+      "pinPrefix": false
+    },
+    "supermemory": {
+      "url": "https://example.com/mcp",
+      "pinned": ["supermemory_recall", "supermemory"]
+    }
+  }
+}
+```
+
+- `pinned: true` exposes every tool from that server; `pinned: ["tool_a", "tool_b"]` exposes only those tools. Missing/false is fully backward-compatible.
+- `--pin` is repeatable and comma-separated, and unions with config: `--pin openviking --pin supermemory.supermemory_recall` or `--pin 'openviking.*,supermemory'`.
+- Original names are kept unless they collide with built-in (`exec`, `read`, `spawn`, `task`, `docs`) or another pinned tool; collisions become `<server>__<tool>`. `pinPrefix: true` always uses that prefix.
+- Pinned calls preserve the downstream `CallToolResult`, including `content`, `isError`, and `structuredContent`.
+
 ---
 
 ## Built-in Sandbox Capabilities (`exec`)
