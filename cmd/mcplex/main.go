@@ -116,12 +116,26 @@ Core serve flags:
   --tools <spec>             Exposed MCP tools: all (default) | exec | read,tasks,docs
   --strict-root              Confine host file, git, and cwd access strictly to --cwd (+ --allow-root)
   --mcp-config <file>        Downstream mcpServers JSON config (repeatable)
+  --catalog-preview <n>      Downstream tool names shown per server (default 6; 0 disables catalog injection)
+  --pin <selector>           Expose a downstream tool directly (repeatable/comma-separated: server, server.*, server.tool)
   --policy-file <file>       Custom JSON policy rules file (repeatable)
   --public-url <url>         Public HTTPS origin when exposed via a tunnel (allowed Host; OAuth issuer)
   --oauth                    Act as OAuth 2.1 server for OAuth-only clients (needs --public-url, --token)
 
 Advanced flags (run 'mcplex serve -h' for full list):
   --allow-root, --data-dir, --max-output, --cors-origin, --insecure-no-token, --session-idle-ttl, --oauth-redirect-allow, --compact-schema, --trust-workspace-mcp`)
+}
+
+func splitCommaSeparated(values []string) []string {
+	var out []string
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
 }
 
 func parseToolSet(spec string) (mcpserver.ToolSet, error) {
@@ -205,6 +219,7 @@ func runServe(args []string) int {
 	trustWsMCP := fs.Bool("trust-workspace-mcp", false, "Opt in to <workspace>/.agents/mcp_config.json")
 	maxOut := fs.Int("max-output", defaultGenericMaxOutputBytes, "Default inline output byte cap")
 	compactSchema := fs.Bool("compact-schema", false, "Use minimal one-line exec tool description")
+	catalogPreview := fs.Int("catalog-preview", 6, "Downstream tool names shown per server (0 disables catalog injection)")
 	httpAddr := fs.String("http", "", "Serve Streamable HTTP on this address (e.g. 127.0.0.1:8787) instead of stdio")
 	httpPath := fs.String("http-path", "/mcp", "HTTP endpoint path for Streamable HTTP mode")
 	token := fs.String("token", os.Getenv("MCPLEX_TOKEN"), "Bearer token required in HTTP mode")
@@ -215,12 +230,13 @@ func runServe(args []string) int {
 	publicURL := fs.String("public-url", "", "Public HTTPS origin of this server when exposed through a tunnel (e.g. https://mcp.example.com); allowed as Host and used as OAuth issuer")
 	oauthEnabled := fs.Bool("oauth", false, "HTTP mode: act as an OAuth 2.1 authorization server so OAuth-only MCP clients (e.g. Gemini custom apps) can connect; needs --public-url (--token is auto-generated in --ui if omitted)")
 
-	var wsSpecs, extraRoots, mcpConfigs, policyFiles stringListFlag
+	var wsSpecs, extraRoots, mcpConfigs, policyFiles, pinSpecs stringListFlag
 	fs.Var(&wsSpecs, "workspace", "Mount workspace root (repeatable: [name=]path[:ro|rw]; first is primary)")
 	fs.Var(&wsSpecs, "w", "Short alias for --workspace")
 	fs.Var(&extraRoots, "allow-root", "Additional allowed workspace root (repeatable)")
 	fs.Var(&mcpConfigs, "mcp-config", "Downstream mcpServers JSON config path (repeatable)")
 	fs.Var(&policyFiles, "policy-file", "Custom JSON policy file (repeatable)")
+	fs.Var(&pinSpecs, "pin", "Expose downstream tools directly (repeatable/comma-separated: server, server.*, server.tool)")
 	var oauthRedirects stringListFlag
 	fs.Var(&oauthRedirects, "oauth-redirect-allow", "Extra allowed OAuth redirect URI pattern (repeatable; trailing * = prefix, \"loopback\" = local native clients). Google redirect URIs are always allowed")
 	if err := fs.Parse(args); err != nil {
@@ -255,6 +271,10 @@ func runServe(args []string) int {
 	toolSet, err := parseToolSet(*toolsFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --tools value: %v\n", err)
+		return 1
+	}
+	if *catalogPreview < 0 {
+		fmt.Fprintln(os.Stderr, "invalid --catalog-preview value: must be >= 0")
 		return 1
 	}
 
@@ -342,6 +362,10 @@ func runServe(args []string) int {
 		SkillResourceURI:   skillResourceURI,
 		SkillResourceName:  "MCPlex Code Mode Skill",
 		SkillResourceText:  skill.FullGuideForToolset(toolSet.Read, toolSet.Tasks, toolSet.Docs),
+		CatalogPreview:     *catalogPreview,
+		CatalogDisabled:    *catalogPreview == 0,
+		Pinned:             splitCommaSeparated(pinSpecs),
+		CompactSchema:      *compactSchema,
 	})
 
 	if strings.TrimSpace(*httpAddr) != "" {

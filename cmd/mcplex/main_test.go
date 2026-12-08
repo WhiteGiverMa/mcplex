@@ -173,3 +173,11 @@ func TestParseInterspersedFlags(t *testing.T) {
 		t.Fatalf("got pos=%v dir=%q json=%v err=%v", pos, *dir, *js, err)
 	}
 }
+
+func TestSplitCommaSeparatedPinSpecs(t *testing.T) {
+	got := splitCommaSeparated([]string{"supermemory, openviking.find", " server.* ", "", "server.tool"})
+	want := []string{"supermemory", "openviking.find", "server.*", "server.tool"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("splitCommaSeparated() = %v, want %v", got, want)
+	}
+}

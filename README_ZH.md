@@ -110,6 +110,34 @@ MCPLEX_TOKEN="<你的 --token>" node check.mjs https://mcp.example.com
 | `task` | 后台任务统一管理：`list`、`status`、按字节 `offset`/`tail` 增量拉取 `logs`、带正则 `expect` 毫秒级唤醒的 `wait`、交互式 `input`、`kill` 与 `kill_all` |
 | `docs` | 零开销按需文档查询（无参查目录、`{ topic }` 查命名空间精确签名与示例、`{ query }` 关键词检索），大幅降低握手期上下文占用 |
 
+### 下游工具目录与直接固定工具
+
+首次 `initialize` 或 `tools/list` 时，MCPlex 会并发发现已配置的下游 MCP 工具，每个服务器最多等待 4 秒；精简且中立的目录会追加到 `initialize.result.instructions` 与 `exec` 描述。`--catalog-preview N` 调整每台服务器的预览数量（默认 `6`），`--catalog-preview 0` 关闭目录注入；`--compact-schema` 会保持 `exec` 描述精简。
+
+可将选定的下游工具直接暴露到顶层 `tools/list`，让 `tools/call` 绕过 TypeScript 沙箱直达下游：
+
+```json
+{
+  "mcpServers": {
+    "openviking": {
+      "command": "openviking",
+      "args": ["mcp"],
+      "pinned": true,
+      "pinPrefix": false
+    },
+    "supermemory": {
+      "url": "https://example.com/mcp",
+      "pinned": ["supermemory_recall", "supermemory"]
+    }
+  }
+}
+```
+
+- `pinned: true` 暴露该服务器全部工具；`pinned: ["tool_a", "tool_b"]` 只暴露指定工具。缺失或 `false` 完全向后兼容。
+- `--pin` 可重复传入，也支持逗号分隔，并与配置取并集：`--pin openviking --pin supermemory.supermemory_recall`，或 `--pin 'openviking.*,supermemory'`。
+- 默认保留原始工具名；若与内置工具（`exec`、`read`、`spawn`、`task`、`docs`）或其他固定工具重名，则改为 `<server>__<tool>`。`pinPrefix: true` 始终使用该前缀。
+- 固定调用原样保留下游 `CallToolResult`，包括 `content`、`isError` 与 `structuredContent`。
+
 ---
 
 ## 内置沙箱能力一览（`exec`）
